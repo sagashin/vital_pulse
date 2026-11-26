@@ -1,4 +1,5 @@
 import { type MealType } from "@/lib/db/schema";
+import { loadUserSettings } from "@/lib/settings";
 
 export interface ParsedVoiceCommand {
   category: "body" | "meal" | "workout" | "sleep";
@@ -86,6 +87,50 @@ export const FOOD_DICTIONARY: Array<{
   { keywords: ["定食", "弁当", "幕の内"], name: "バランス定食・弁当", cal: 680, p: 28, f: 20, c: 88 },
 ];
 
+const ITEM_COUNT_UNITS = "(?:個|つ|本|杯|枚|パック|切れ|皿|丁|袋|缶|粒|人前|スクープ)";
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractItemCountAndConsume(
+  text: string,
+  keywordLower: string
+): { count: number; updatedText: string } {
+  const escaped = escapeRegExp(keywordLower);
+
+  const afterUnitRegex = new RegExp(
+    `${escaped}\\s*(\\d+(?:\\.\\d+)?)\\s*${ITEM_COUNT_UNITS}`,
+    "i"
+  );
+  const afterMultRegex = new RegExp(
+    `${escaped}\\s*[×x*]\\s*(\\d+(?:\\.\\d+)?)(?!\\s*(?:g|kg|ml|kcal|分|時間))`,
+    "i"
+  );
+  const beforeUnitRegex = new RegExp(
+    `(\\d+(?:\\.\\d+)?)\\s*${ITEM_COUNT_UNITS}\\s*(?:の\\s*)?${escaped}`,
+    "i"
+  );
+
+  for (const regex of [afterUnitRegex, afterMultRegex, beforeUnitRegex]) {
+    const match = text.match(regex);
+    if (match) {
+      const parsed = parseFloat(match[1]);
+      const count =
+        Number.isFinite(parsed) && parsed >= 0.25 && parsed <= 20 ? parsed : 1;
+      return {
+        count,
+        updatedText: text.replace(match[0], " "),
+      };
+    }
+  }
+
+  return {
+    count: 1,
+    updatedText: text.replaceAll(keywordLower, " "),
+  };
+}
+
 /**
  * 入力された食事テキスト（例: "鮭おにぎりとサラダチキンと味噌汁"）から、
  * だいたいのカロリーとPFC（タンパク質・脂質・炭水化物）を瞬時に自動推定する
@@ -108,7 +153,7 @@ export function estimateNutritionFromMealText(text: string): EstimatedMealNutrit
 
   // 「納豆ご飯」がマッチしたときに「納豆」と「ご飯」が二重加算されないように、長いキーワードを優先してマッチング
   let remainingText = normalized.toLowerCase();
-  const matched: typeof FOOD_DICTIONARY = [];
+  const matched: Array<{ entry: (typeof FOOD_DICTIONARY)[number]; count: number }> = [];
 
   const sortedDict = [...FOOD_DICTIONARY].sort(
     (a, b) => Math.max(...b.keywords.map((k) => k.length)) - Math.max(...a.keywords.map((k) => k.length))
@@ -118,9 +163,13 @@ export function estimateNutritionFromMealText(text: string): EstimatedMealNutrit
     const sortedKeywords = [...entry.keywords].sort((a, b) => b.length - a.length);
     const hitKw = sortedKeywords.find((kw) => remainingText.includes(kw.toLowerCase()));
     if (hitKw) {
-      matched.push(entry);
-      // マッチしたキーワード部分を消費して二重カウントを防ぐ
-      remainingText = remainingText.replaceAll(hitKw.toLowerCase(), " ");
+      const { count, updatedText } = extractItemCountAndConsume(
+        remainingText,
+        hitKw.toLowerCase()
+      );
+      matched.push({ entry, count });
+      // マッチしたキーワードと個数部分を消費して二重カウントを防ぐ
+      remainingText = updatedText;
     }
   }
 
@@ -133,24 +182,39 @@ export function estimateNutritionFromMealText(text: string): EstimatedMealNutrit
   }
 
   if (matched.length > 0) {
-    const rawCal = matched.reduce((s, f) => s + f.cal, 0) * portionMultiplier;
-    const rawP = matched.reduce((s, f) => s + f.p, 0) * portionMultiplier;
-    const rawF = matched.reduce((s, f) => s + f.f, 0) * portionMultiplier;
-    const rawC = matched.reduce((s, f) => s + f.c, 0) * portionMultiplier;
+    const rawCal =
+      matched.reduce((s, { entry, count }) => s + entry.cal * count, 0) * portionMultiplier;
+    const rawP =
+      matched.reduce((s, { entry, count }) => s + entry.p * count, 0) * portionMultiplier;
+    const rawF =
+      matched.reduce((s, { entry, count }) => s + entry.f * count, 0) * portionMultiplier;
+    const rawC =
+      matched.reduce((s, { entry, count }) => s + entry.c * count, 0) * portionMultiplier;
 
     return {
       calories: Math.round(rawCal),
       protein: Number(rawP.toFixed(1)),
       fat: Number(rawF.toFixed(1)),
       carbs: Number(rawC.toFixed(1)),
-      matchedItems: matched.map((m) => m.name),
+      matchedItems: matched.map(({ entry, count }) =>
+        count !== 1 ? `${entry.name}×${count}` : entry.name
+      ),
       source: "dictionary",
     };
   }
 
   // 辞書にない未知のメニュー名でもヒューリスティックでだいたいの数値を算出
   const calMatch = normalized.match(/(\d{2,4})\s*(?:kcal|カロリー|ｶﾛﾘｰ)/i);
-  const calories = Math.round((calMatch ? parseInt(calMatch[1], 10) : 540) * portionMultiplier);
+  const heuristicCountMatch = normalized.match(
+    new RegExp(`(\\d+(?:\\.\\d+)?)\\s*${ITEM_COUNT_UNITS}`, "i")
+  );
+  const heuristicCount =
+    !calMatch && heuristicCountMatch
+      ? Math.min(10, Math.max(0.5, parseFloat(heuristicCountMatch[1]) || 1))
+      : 1;
+  const calories = Math.round(
+    (calMatch ? parseInt(calMatch[1], 10) : 540 * heuristicCount) * portionMultiplier
+  );
 
   return {
     calories,
@@ -162,14 +226,33 @@ export function estimateNutritionFromMealText(text: string): EstimatedMealNutrit
   };
 }
 
+const VOICE_GEMINI_TIMEOUT_MS = 20_000;
+const VOICE_GEMINI_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+] as const;
+
+function parseNonNegativeNumber(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? value : null;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  }
+  return null;
+}
+
 /**
  * Gemini APIキーが設定されている場合、テキストだけでどんな複雑な外食・自炊メニューでも高精度にPFCを推定する
  */
 export async function estimateMealTextWithGemini(params: {
   mealText: string;
   apiKey?: string;
+  model?: string;
 }): Promise<EstimatedMealNutrition> {
-  const { mealText, apiKey = "" } = params;
+  const { mealText, apiKey = "", model } = params;
   const localEst = estimateNutritionFromMealText(mealText);
   const trimmedKey = apiKey.trim();
 
@@ -177,8 +260,7 @@ export async function estimateMealTextWithGemini(params: {
     return localEst;
   }
 
-  try {
-    const prompt = `あなたは管理栄養士AIです。以下の食事内容テキストから、だいたいの総カロリー(kcal)とPFC(g)を推定し、純粋なJSONのみで回答してください。
+  const prompt = `あなたは管理栄養士AIです。以下の食事内容テキストから、だいたいの総カロリー(kcal)とPFC(g)を推定し、純粋なJSONのみで回答してください。
 食事内容: "${mealText}"
 JSON形式:
 {
@@ -189,19 +271,28 @@ JSON形式:
   "items": ["内訳品目1", "内訳品目2"]
 }`;
 
-    const modelsToTry = [
-      "gemini-3.8-flash",
-      "gemini-3.5-flash",
-      "gemini-3.5-flash-lite",
-    ];
-    for (const model of modelsToTry) {
+  const configuredModel = (model ?? loadUserSettings().geminiModel ?? "").trim();
+  const modelsToTry =
+    configuredModel && configuredModel !== "auto"
+      ? Array.from(new Set([configuredModel, ...VOICE_GEMINI_MODELS]))
+      : [...VOICE_GEMINI_MODELS];
+
+  for (const targetModel of modelsToTry) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), VOICE_GEMINI_TIMEOUT_MS);
+
+    try {
       const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-          trimmedKey
-        )}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          targetModel
+        )}:generateContent`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": trimmedKey,
+          },
+          signal: controller.signal,
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
             generationConfig: {
@@ -212,7 +303,13 @@ JSON形式:
         }
       );
 
+      if (res.status === 401 || res.status === 403) {
+        console.warn(`Gemini meal estimation auth error (HTTP ${res.status})`);
+        break;
+      }
+
       if (!res.ok) continue;
+
       const json = await res.json();
       const rawText = json?.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
       const cleaned = rawText
@@ -221,19 +318,32 @@ JSON形式:
         .replace(/```$/i, "")
         .trim();
       const parsed = JSON.parse(cleaned);
-      if (parsed.calories) {
+      const calories = parseNonNegativeNumber(parsed.calories);
+      if (calories !== null) {
+        const defaultMacro = calories === 0 ? 0 : null;
+        const protein = parseNonNegativeNumber(parsed.protein) ?? defaultMacro ?? 25;
+        const fat = parseNonNegativeNumber(parsed.fat) ?? defaultMacro ?? 15;
+        const carbs = parseNonNegativeNumber(parsed.carbs) ?? defaultMacro ?? 60;
+        const items = Array.isArray(parsed.items)
+          ? parsed.items.filter(
+              (item: unknown): item is string =>
+                typeof item === "string" && item.trim().length > 0
+            )
+          : [];
         return {
-          calories: Math.round(Number(parsed.calories)),
-          protein: Number(Number(parsed.protein || 25).toFixed(1)),
-          fat: Number(Number(parsed.fat || 15).toFixed(1)),
-          carbs: Number(Number(parsed.carbs || 60).toFixed(1)),
-          matchedItems: Array.isArray(parsed.items) ? parsed.items : [mealText],
+          calories: Math.round(calories),
+          protein: Number(protein.toFixed(1)),
+          fat: Number(fat.toFixed(1)),
+          carbs: Number(carbs.toFixed(1)),
+          matchedItems: items.length > 0 ? items : [mealText],
           source: "gemini",
         };
       }
+    } catch {
+      // タイムアウトや一時的エラーは次モデルを試行し、全失敗時はローカル推定を返す
+    } finally {
+      clearTimeout(timeoutId);
     }
-  } catch {
-    // 失敗時はローカル推定をそのまま返す
   }
 
   return localEst;
@@ -263,22 +373,40 @@ export function parseNaturalHealthInput(text: string): ParsedVoiceCommand[] {
     }
   }
 
-  const fatMatch = normalized.match(/(?:体脂肪(?:率)?\s*)?(\d{1,2}(?:\.\d+)?)\s*(?:%|パーセント|ﾊﾟｰｾﾝﾄ)/i);
+  const fatMatch = normalized.match(
+    /(?:体脂肪率|体脂肪|脂肪率|BF)\s*(?:は|が|:|：)?\s*(\d{1,2}(?:\.\d+)?)\s*(?:(?:%|パーセント|ﾊﾟｰｾﾝﾄ)|(?=$|[\s、。,]))/i
+  );
+  let extractedBodyFat: number | null = null;
+  if (fatMatch) {
+    const fatVal = parseFloat(fatMatch[1]);
+    if (!isNaN(fatVal) && fatVal >= 2 && fatVal <= 70) {
+      extractedBodyFat = fatVal;
+    }
+  }
 
-  if (extractedWeight !== null) {
-    const weightKg = extractedWeight;
-    const bodyFatPercentage = fatMatch ? parseFloat(fatMatch[1]) : 17.5;
+  if (extractedWeight !== null || extractedBodyFat !== null) {
+    const summaryParts: string[] = [];
+    if (extractedWeight !== null) summaryParts.push(`体重 ${extractedWeight}kg`);
+    if (extractedBodyFat !== null) summaryParts.push(`体脂肪率 ${extractedBodyFat}%`);
     results.push({
       category: "body",
-      summary: `体重 ${weightKg}kg / 体脂肪率 ${bodyFatPercentage}%`,
-      weightKg,
-      bodyFatPercentage,
+      summary: summaryParts.join(" / "),
+      ...(extractedWeight !== null ? { weightKg: extractedWeight } : {}),
+      ...(extractedBodyFat !== null ? { bodyFatPercentage: extractedBodyFat } : {}),
     });
   }
 
   // 2. 睡眠の抽出
-  const sleepMatch = normalized.match(/(?:睡眠\s*)?(\d{1,2}(?:\.\d+)?)\s*時間(半)?(?:寝た|睡眠)?/);
-  if (sleepMatch && (normalized.includes("睡眠") || normalized.includes("寝た") || normalized.includes("寝"))) {
+  const explicitSleepMatch =
+    normalized.match(/睡眠\s*(\d{1,2}(?:\.\d+)?)\s*時間(半)?/) ||
+    normalized.match(/(\d{1,2}(?:\.\d+)?)\s*時間(半)?\s*(?:寝た|寝て|寝|睡眠)/);
+  const hasSleepKeyword =
+    normalized.includes("睡眠") || normalized.includes("寝た") || normalized.includes("寝");
+  const sleepMatch =
+    explicitSleepMatch ||
+    (hasSleepKeyword ? normalized.match(/(\d{1,2}(?:\.\d+)?)\s*時間(半)?/) : null);
+
+  if (sleepMatch && hasSleepKeyword) {
     let sleepHours = parseFloat(sleepMatch[1]);
     if (sleepMatch[2]) sleepHours += 0.5;
     const sleepQuality: 1 | 2 | 3 | 4 | 5 = sleepHours >= 7.5 ? 5 : sleepHours >= 6.8 ? 4 : 3;
@@ -292,10 +420,28 @@ export function parseNaturalHealthInput(text: string): ParsedVoiceCommand[] {
 
   // 3. 運動の抽出
   const workoutKeywords = ["ランニング", "ジョギング", "筋トレ", "ウォーキング", "散歩", "ヨガ", "ストレッチ", "HIIT", "バイク", "水泳", "ジム"];
-  const matchedWorkout = workoutKeywords.find((kw) => normalized.includes(kw));
+  const matchedWorkout = workoutKeywords.find((kw) =>
+    kw === "HIIT" ? normalized.toUpperCase().includes("HIIT") : normalized.includes(kw)
+  );
   if (matchedWorkout) {
-    const minMatch = normalized.match(/(\d{1,3})\s*分/);
-    const durationMinutes = minMatch ? parseInt(minMatch[1], 10) : 30;
+    const workoutSource =
+      sleepMatch && hasSleepKeyword ? normalized.replace(sleepMatch[0], " ") : normalized;
+    const hourMinMatch = workoutSource.match(
+      /(\d{1,2}(?:\.\d+)?)\s*時間(?:(\d{1,2})\s*分|(半))?/
+    );
+    const minMatch = workoutSource.match(/(\d{1,3})\s*分/);
+    let durationMinutes = 30;
+    if (hourMinMatch) {
+      const hours = parseFloat(hourMinMatch[1]);
+      const extraMinutes = hourMinMatch[2]
+        ? parseInt(hourMinMatch[2], 10)
+        : hourMinMatch[3]
+        ? 30
+        : 0;
+      durationMinutes = Math.max(1, Math.round(hours * 60 + extraMinutes));
+    } else if (minMatch) {
+      durationMinutes = Math.max(1, parseInt(minMatch[1], 10));
+    }
     const calPerMin =
       matchedWorkout === "HIIT" ? 11 : matchedWorkout === "ランニング" ? 9.5 : matchedWorkout === "筋トレ" ? 7 : 4.5;
     const caloriesBurned = Math.round(durationMinutes * calPerMin);
@@ -344,7 +490,12 @@ export function parseNaturalHealthInput(text: string): ParsedVoiceCommand[] {
         fat: est.fat,
         carbs: est.carbs,
       });
-    } else if (extractedWeight === null && !matchedWorkout && !sleepMatch) {
+    } else if (
+      extractedWeight === null &&
+      extractedBodyFat === null &&
+      !matchedWorkout &&
+      !(sleepMatch && hasSleepKeyword)
+    ) {
       const cleanDesc =
         normalized
           .replace(/(朝ごはん|朝食|昼ごはん|昼食|夜ごはん|夕食|に|を|食べた|飲んだ)/g, "")

@@ -114,15 +114,22 @@ export function calculateMetabolicAndBioAge(params: {
   const bmrAgeOffset = Math.max(-3.5, Math.min(3.5, (stdBmrPerKg - bmrPerKg) * 1.1));
 
   // (C) 睡眠・活動・Readinessによるライフスタイル年齢補正 (-4歳 〜 +3歳)
+  // 未記録日 (0) はペナルティ/ボーナスを適用しない
   let lifestyleOffset = 0;
-  if (readinessScore >= 82) lifestyleOffset -= 2.0;
-  else if (readinessScore < 65) lifestyleOffset += 1.5;
+  if (readinessScore > 0) {
+    if (readinessScore >= 82) lifestyleOffset -= 2.0;
+    else if (readinessScore < 65) lifestyleOffset += 1.5;
+  }
 
-  if (steps >= 8500) lifestyleOffset -= 1.2;
-  else if (steps < 4500) lifestyleOffset += 1.0;
+  if (steps > 0) {
+    if (steps >= 8500) lifestyleOffset -= 1.2;
+    else if (steps < 4500) lifestyleOffset += 1.0;
+  }
 
-  if (sleepHours >= 7.0 && sleepHours <= 8.5) lifestyleOffset -= 1.0;
-  else if (sleepHours < 6.0) lifestyleOffset += 1.2;
+  if (sleepHours > 0) {
+    if (sleepHours >= 7.0 && sleepHours <= 8.5) lifestyleOffset -= 1.0;
+    else if (sleepHours < 6.0) lifestyleOffset += 1.2;
+  }
 
   const rawBioAge = Math.round(
     chronologicalAge + fatAgeOffset + bmrAgeOffset + lifestyleOffset
@@ -138,6 +145,10 @@ export function calculateMetabolicAndBioAge(params: {
     } kcal）です。食事を記録すると基礎代謝・総消費とのバランスをリアルタイム判定します。`;
   } else if (intakeCalories < personalBmr * 0.85) {
     metabolicComment = `⚠️ 現在の摂取カロリー（${intakeCalories}kcal）が基礎代謝（${personalBmr}kcal）を大きく下回っています。筋肉分解や代謝低下を防ぐため、タンパク質を中心に最低でも基礎代謝付近まで補給しましょう。`;
+  } else if (calorieBalance < -550) {
+    metabolicComment = `⚠️ 総消費カロリー（${estimatedTdee}kcal）に対して ${Math.abs(
+      calorieBalance
+    )}kcal の大幅なアンダーカロリー（過度な赤字）状態です。エネルギー不足による筋肉分解や疲労蓄積を防ぐため、タンパク質と良質な炭水化物をもう少し補給しましょう。`;
   } else if (calorieBalance >= -550 && calorieBalance <= -150) {
     metabolicComment = `🔥 基礎代謝（${personalBmr}kcal）をしっかり上回りつつ、総消費カロリー（${estimatedTdee}kcal）に対して ${Math.abs(
       calorieBalance

@@ -126,6 +126,13 @@ export function addDaysToDateStr(dateStr: string, deltaDays: number): string {
 export async function recalculateAndSaveReadiness(date: string): Promise<number> {
   const sleepRecords = await db.sleepLogs.where("date").equals(date).toArray();
   const sleep = sleepRecords[sleepRecords.length - 1];
+  const existingActivities = await db.activities.where("date").equals(date).toArray();
+
+  // 睡眠ログも既存の活動記録も存在しない未記録日には、仮定値で新規レコードを生成しない
+  if (!sleep && existingActivities.length === 0) {
+    return 0;
+  }
+
   const sleepHours = sleep ? sleep.durationHours : 7.0;
   const sleepQuality = sleep ? sleep.qualityScore : 3;
 
@@ -143,7 +150,6 @@ export async function recalculateAndSaveReadiness(date: string): Promise<number>
     prevActiveMinutes
   );
 
-  const existingActivities = await db.activities.where("date").equals(date).toArray();
   if (existingActivities.length > 0) {
     const primary = existingActivities[0];
     if (primary.id) {
@@ -175,87 +181,103 @@ export async function upsertBodyMetric(
   weightKg: number,
   bodyFatPercentage: number
 ): Promise<void> {
-  const existing = await db.bodyMetrics.where("date").equals(date).toArray();
-  if (existing.length > 0) {
-    if (existing[0].id) {
-      await db.bodyMetrics.update(existing[0].id, {
+  await db.transaction("rw", db.bodyMetrics, async () => {
+    const existing = await db.bodyMetrics.where("date").equals(date).toArray();
+    if (existing.length > 0) {
+      if (existing[0].id) {
+        await db.bodyMetrics.update(existing[0].id, {
+          weightKg,
+          bodyFatPercentage,
+        });
+      }
+      for (let i = 1; i < existing.length; i++) {
+        if (existing[i].id) {
+          await db.bodyMetrics.delete(existing[i].id!);
+        }
+      }
+    } else {
+      await db.bodyMetrics.add({
+        date,
         weightKg,
         bodyFatPercentage,
       });
     }
-    for (let i = 1; i < existing.length; i++) {
-      if (existing[i].id) {
-        await db.bodyMetrics.delete(existing[i].id!);
-      }
-    }
-  } else {
-    await db.bodyMetrics.add({
-      date,
-      weightKg,
-      bodyFatPercentage,
-    });
-  }
+  });
 }
 
 /**
  * sleepLogs テーブルの1日1件安全なUpsert ＆ Readiness自動再計算
  */
 export async function upsertSleepLog(log: Omit<SleepLog, "id">): Promise<void> {
-  const existing = await db.sleepLogs.where("date").equals(log.date).toArray();
-  if (existing.length > 0) {
-    if (existing[0].id) {
-      await db.sleepLogs.update(existing[0].id, {
+  await db.transaction("rw", [db.sleepLogs, db.workouts, db.activities], async () => {
+    const existing = await db.sleepLogs.where("date").equals(log.date).toArray();
+    if (existing.length > 0) {
+      if (existing[0].id) {
+        await db.sleepLogs.update(existing[0].id, {
+          bedTime: log.bedTime,
+          wakeTime: log.wakeTime,
+          durationHours: log.durationHours,
+          qualityScore: log.qualityScore,
+        });
+      }
+      for (let i = 1; i < existing.length; i++) {
+        if (existing[i].id) {
+          await db.sleepLogs.delete(existing[i].id!);
+        }
+      }
+    } else {
+      await db.sleepLogs.add({
+        date: log.date,
         bedTime: log.bedTime,
         wakeTime: log.wakeTime,
         durationHours: log.durationHours,
         qualityScore: log.qualityScore,
       });
     }
-    for (let i = 1; i < existing.length; i++) {
-      if (existing[i].id) {
-        await db.sleepLogs.delete(existing[i].id!);
-      }
-    }
-  } else {
-    await db.sleepLogs.add({
-      date: log.date,
-      bedTime: log.bedTime,
-      wakeTime: log.wakeTime,
-      durationHours: log.durationHours,
-      qualityScore: log.qualityScore,
-    });
-  }
-  await recalculateAndSaveReadiness(log.date);
+    await recalculateAndSaveReadiness(log.date);
+  });
 }
 
 /**
- * activities テーブルの1日1件安全なUpsert ＆ Readiness自動再計算
+ * activities テーブルの1日1件安全なUpsert ＆ 当日・翌日Readiness自動再計算
  */
 export async function upsertActivityLog(
   date: string,
   steps: number,
   activeMinutes: number
 ): Promise<void> {
-  const existing = await db.activities.where("date").equals(date).toArray();
-  if (existing.length > 0) {
-    if (existing[0].id) {
-      await db.activities.update(existing[0].id, {
+  await db.transaction("rw", [db.activities, db.sleepLogs, db.workouts], async () => {
+    const existing = await db.activities.where("date").equals(date).toArray();
+    if (existing.length > 0) {
+      if (existing[0].id) {
+        await db.activities.update(existing[0].id, {
+          steps,
+          activeMinutes,
+        });
+      }
+      for (let i = 1; i < existing.length; i++) {
+        if (existing[i].id) {
+          await db.activities.delete(existing[i].id!);
+        }
+      }
+    } else {
+      await db.activities.add({
+        date,
         steps,
         activeMinutes,
+        readinessScore: 75,
       });
     }
-    for (let i = 1; i < existing.length; i++) {
-      if (existing[i].id) {
-        await db.activities.delete(existing[i].id!);
-      }
+    await recalculateAndSaveReadiness(date);
+
+    // 当日の activeMinutes は翌日の回復バランス判定に参照されるため、翌日記録があれば再計算する
+    const nextDate = addDaysToDateStr(date, 1);
+    const [nextSleeps, nextActivities] = await Promise.all([
+      db.sleepLogs.where("date").equals(nextDate).count(),
+      db.activities.where("date").equals(nextDate).count(),
+    ]);
+    if (nextSleeps > 0 || nextActivities > 0) {
+      await recalculateAndSaveReadiness(nextDate);
     }
-  } else {
-    await db.activities.add({
-      date,
-      steps,
-      activeMinutes,
-      readinessScore: 75,
-    });
-  }
-  await recalculateAndSaveReadiness(date);
+  });
 }

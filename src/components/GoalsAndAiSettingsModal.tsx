@@ -11,6 +11,8 @@ import {
   Sparkles,
   RotateCcw,
   UserCheck,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import {
   DEFAULT_USER_SETTINGS,
@@ -26,6 +28,18 @@ interface GoalsAndAiSettingsModalProps {
   onSaveSettings: (next: UserGoalsAndSettings) => void;
 }
 
+function clampNumericSetting(
+  value: number,
+  min: number,
+  max: number,
+  fallback: number
+): number {
+  if (!Number.isFinite(value) || value < min) {
+    return value === 0 ? fallback : Math.max(min, fallback);
+  }
+  return Math.min(max, value);
+}
+
 export function GoalsAndAiSettingsModal({
   isOpen,
   onClose,
@@ -33,27 +47,88 @@ export function GoalsAndAiSettingsModal({
   onSaveSettings,
 }: GoalsAndAiSettingsModalProps) {
   const [form, setForm] = useState<UserGoalsAndSettings>(settings);
+  const [showApiKey, setShowApiKey] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setForm(settings);
+      setShowApiKey(false);
     }
   }, [isOpen, settings]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, onClose]);
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveSettings(form);
+    const sanitized: UserGoalsAndSettings = {
+      ...form,
+      heightCm: clampNumericSetting(form.heightCm, 100, 250, DEFAULT_USER_SETTINGS.heightCm),
+      targetWeightKg: clampNumericSetting(
+        form.targetWeightKg,
+        25,
+        250,
+        DEFAULT_USER_SETTINGS.targetWeightKg
+      ),
+      targetBodyFatPct: clampNumericSetting(
+        form.targetBodyFatPct,
+        3,
+        60,
+        DEFAULT_USER_SETTINGS.targetBodyFatPct
+      ),
+      targetSteps: Math.round(
+        clampNumericSetting(form.targetSteps, 500, 100000, DEFAULT_USER_SETTINGS.targetSteps)
+      ),
+      targetSleepHours: clampNumericSetting(
+        form.targetSleepHours,
+        3,
+        16,
+        DEFAULT_USER_SETTINGS.targetSleepHours
+      ),
+      targetCalories: Math.round(
+        clampNumericSetting(
+          form.targetCalories,
+          500,
+          10000,
+          DEFAULT_USER_SETTINGS.targetCalories
+        )
+      ),
+      targetProteinG: Math.round(
+        clampNumericSetting(
+          form.targetProteinG,
+          10,
+          500,
+          DEFAULT_USER_SETTINGS.targetProteinG
+        )
+      ),
+      targetFatG: Math.round(
+        clampNumericSetting(form.targetFatG, 10, 300, DEFAULT_USER_SETTINGS.targetFatG)
+      ),
+      targetCarbsG: Math.round(
+        clampNumericSetting(form.targetCarbsG, 10, 1000, DEFAULT_USER_SETTINGS.targetCarbsG)
+      ),
+    };
+    onSaveSettings(sanitized);
     onClose();
   };
 
   const handleResetDefaults = () => {
-    setForm({
+    setForm((prev) => ({
       ...DEFAULT_USER_SETTINGS,
-      birthDate: form.birthDate,
-      gender: form.gender,
-      heightCm: form.heightCm,
-      geminiApiKey: form.geminiApiKey,
-    });
+      birthDate: prev.birthDate,
+      gender: prev.gender,
+      heightCm: prev.heightCm,
+      geminiApiKey: prev.geminiApiKey,
+      geminiModel: prev.geminiModel,
+    }));
   };
 
   const currentAge = calculateChronologicalAge(form.birthDate);
@@ -71,6 +146,9 @@ export function GoalsAndAiSettingsModal({
           />
 
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="プロフィール・目標 & Gemini AI設定"
             initial={{ y: 60, opacity: 0, scale: 0.97 }}
             animate={{ y: 0, opacity: 1, scale: 1 }}
             exit={{ y: 60, opacity: 0, scale: 0.97 }}
@@ -91,7 +169,9 @@ export function GoalsAndAiSettingsModal({
                 </div>
               </div>
               <button
+                type="button"
                 onClick={onClose}
+                aria-label="閉じる"
                 className="p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
@@ -152,6 +232,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="0.5"
+                      min={100}
+                      max={250}
+                      required
                       value={form.heightCm}
                       onChange={(e) =>
                         setForm({ ...form, heightCm: Number(e.target.value) })
@@ -187,6 +270,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="0.1"
+                      min={25}
+                      max={250}
+                      required
                       value={form.targetWeightKg}
                       onChange={(e) =>
                         setForm({ ...form, targetWeightKg: Number(e.target.value) })
@@ -201,6 +287,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="0.1"
+                      min={3}
+                      max={60}
+                      required
                       value={form.targetBodyFatPct}
                       onChange={(e) =>
                         setForm({ ...form, targetBodyFatPct: Number(e.target.value) })
@@ -215,6 +304,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="500"
+                      min={500}
+                      max={100000}
+                      required
                       value={form.targetSteps}
                       onChange={(e) =>
                         setForm({ ...form, targetSteps: Number(e.target.value) })
@@ -229,6 +321,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="0.5"
+                      min={3}
+                      max={16}
+                      required
                       value={form.targetSleepHours}
                       onChange={(e) =>
                         setForm({ ...form, targetSleepHours: Number(e.target.value) })
@@ -254,6 +349,9 @@ export function GoalsAndAiSettingsModal({
                     <input
                       type="number"
                       step="50"
+                      min={500}
+                      max={10000}
+                      required
                       value={form.targetCalories}
                       onChange={(e) =>
                         setForm({ ...form, targetCalories: Number(e.target.value) })
@@ -267,6 +365,9 @@ export function GoalsAndAiSettingsModal({
                     </label>
                     <input
                       type="number"
+                      min={10}
+                      max={500}
+                      required
                       value={form.targetProteinG}
                       onChange={(e) =>
                         setForm({ ...form, targetProteinG: Number(e.target.value) })
@@ -280,6 +381,9 @@ export function GoalsAndAiSettingsModal({
                     </label>
                     <input
                       type="number"
+                      min={10}
+                      max={300}
+                      required
                       value={form.targetFatG}
                       onChange={(e) =>
                         setForm({ ...form, targetFatG: Number(e.target.value) })
@@ -293,6 +397,9 @@ export function GoalsAndAiSettingsModal({
                     </label>
                     <input
                       type="number"
+                      min={10}
+                      max={1000}
+                      required
                       value={form.targetCarbsG}
                       onChange={(e) =>
                         setForm({ ...form, targetCarbsG: Number(e.target.value) })
@@ -318,15 +425,31 @@ export function GoalsAndAiSettingsModal({
                     <label className="block text-[11px] text-slate-400 mb-1">
                       Gemini API Key (AIza...)
                     </label>
-                    <input
-                      type="password"
-                      value={form.geminiApiKey}
-                      onChange={(e) =>
-                        setForm({ ...form, geminiApiKey: e.target.value })
-                      }
-                      placeholder="未設定時はローカルAI辞書推定に自動フォールバック"
-                      className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3.5 py-2 text-base sm:text-xs text-white font-mono"
-                    />
+                    <div className="relative">
+                      <input
+                        type={showApiKey ? "text" : "password"}
+                        value={form.geminiApiKey}
+                        onChange={(e) =>
+                          setForm({ ...form, geminiApiKey: e.target.value })
+                        }
+                        placeholder="未設定時はローカルAI辞書推定に自動フォールバック"
+                        autoComplete="off"
+                        className="w-full rounded-xl bg-slate-950 border border-slate-800 pl-3.5 pr-10 py-2 text-base sm:text-xs text-white font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowApiKey((prev) => !prev)}
+                        aria-label={showApiKey ? "APIキーを隠す" : "APIキーを表示"}
+                        title={showApiKey ? "APIキーを隠す" : "APIキーを表示"}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800/80 transition"
+                      >
+                        {showApiKey ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">
@@ -339,10 +462,10 @@ export function GoalsAndAiSettingsModal({
                       }
                       className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-base sm:text-xs text-white"
                     >
-                      <option value="auto">自動選択 (推奨・最新Gemini 3系)</option>
-                      <option value="gemini-3.8-flash">gemini-3.8-flash (最新・高精度)</option>
-                      <option value="gemini-3.5-flash">gemini-3.5-flash (高速・安定)</option>
-                      <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (最速・軽量)</option>
+                      <option value="auto">自動選択 (推奨・最新Flash)</option>
+                      <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                      <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+                      <option value="gemini-2.0-flash">gemini-2.0-flash</option>
                     </select>
                   </div>
                 </div>

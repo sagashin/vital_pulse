@@ -39,27 +39,114 @@ export const DEFAULT_USER_SETTINGS: UserGoalsAndSettings = {
 
 const STORAGE_KEY = "vital_pulse_user_settings_v1";
 
+const OBSOLETE_GEMINI_MODELS = [
+  "gemini-1.5-flash",
+  "gemini-1.5-flash-8b",
+  "gemini-1.5-pro",
+  "gemini-1.0-pro",
+  "gemini-1.0-pro-vision",
+  "gemini-pro",
+];
+
+function clampPositiveNumber(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+export function sanitizeUserSettings(
+  raw: Record<string, unknown> | null | undefined
+): UserGoalsAndSettings {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return DEFAULT_USER_SETTINGS;
+  }
+
+  const rawModel = typeof raw.geminiModel === "string" ? raw.geminiModel.trim() : "";
+  const isDeprecatedModel =
+    !rawModel ||
+    OBSOLETE_GEMINI_MODELS.includes(rawModel) ||
+    /^gemini-1\.[05](-|$)/.test(rawModel);
+
+  const birthDate =
+    typeof raw.birthDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.birthDate)
+      ? raw.birthDate
+      : DEFAULT_USER_SETTINGS.birthDate;
+
+  const gender: BiologicalSex =
+    raw.gender === "female" || raw.gender === "male"
+      ? raw.gender
+      : DEFAULT_USER_SETTINGS.gender;
+
+  return {
+    birthDate,
+    gender,
+    heightCm: clampPositiveNumber(raw.heightCm, DEFAULT_USER_SETTINGS.heightCm, 50, 260),
+    targetWeightKg: clampPositiveNumber(
+      raw.targetWeightKg,
+      DEFAULT_USER_SETTINGS.targetWeightKg,
+      20,
+      350
+    ),
+    targetBodyFatPct: clampPositiveNumber(
+      raw.targetBodyFatPct,
+      DEFAULT_USER_SETTINGS.targetBodyFatPct,
+      1,
+      70
+    ),
+    targetCalories: clampPositiveNumber(
+      raw.targetCalories,
+      DEFAULT_USER_SETTINGS.targetCalories,
+      100,
+      15000
+    ),
+    targetProteinG: clampPositiveNumber(
+      raw.targetProteinG,
+      DEFAULT_USER_SETTINGS.targetProteinG,
+      1,
+      600
+    ),
+    targetFatG: clampPositiveNumber(
+      raw.targetFatG,
+      DEFAULT_USER_SETTINGS.targetFatG,
+      1,
+      400
+    ),
+    targetCarbsG: clampPositiveNumber(
+      raw.targetCarbsG,
+      DEFAULT_USER_SETTINGS.targetCarbsG,
+      1,
+      1500
+    ),
+    targetSteps: clampPositiveNumber(
+      raw.targetSteps,
+      DEFAULT_USER_SETTINGS.targetSteps,
+      1,
+      100000
+    ),
+    targetSleepHours: clampPositiveNumber(
+      raw.targetSleepHours,
+      DEFAULT_USER_SETTINGS.targetSleepHours,
+      1,
+      24
+    ),
+    geminiApiKey: typeof raw.geminiApiKey === "string" ? raw.geminiApiKey : "",
+    // 廃止された Gemini 1.5 / 1.0 系モデルのみ "auto" にリセット（2.5 / 2.0 系は保持）
+    geminiModel: isDeprecatedModel ? "auto" : rawModel,
+  };
+}
+
 export function loadUserSettings(): UserGoalsAndSettings {
   if (typeof window === "undefined") return DEFAULT_USER_SETTINGS;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_USER_SETTINGS;
     const parsed = JSON.parse(raw);
-    // 旧世代モデル（Gemini 2.x / 1.x）がローカル保存されている場合は "auto"（Gemini 3系）に自動リセット
-    const obsoleteModels = [
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
-      "gemini-2.0-flash",
-      "gemini-1.5-flash",
-      "gemini-1.5-pro",
-    ];
-    if (obsoleteModels.includes(parsed.geminiModel)) {
-      parsed.geminiModel = "auto";
-    }
-    return {
-      ...DEFAULT_USER_SETTINGS,
-      ...parsed,
-    };
+    return sanitizeUserSettings(parsed);
   } catch {
     return DEFAULT_USER_SETTINGS;
   }
@@ -67,7 +154,7 @@ export function loadUserSettings(): UserGoalsAndSettings {
 
 export function saveUserSettings(settings: UserGoalsAndSettings): void {
   if (typeof window === "undefined") return;
-  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+  window.localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizeUserSettings(settings as unknown as Record<string, unknown>)));
 }
 
 /**
@@ -75,12 +162,22 @@ export function saveUserSettings(settings: UserGoalsAndSettings): void {
  */
 export function calculateChronologicalAge(birthDateStr: string): number {
   if (!birthDateStr) return 35;
-  const birth = new Date(birthDateStr);
-  if (isNaN(birth.getTime())) return 35;
+  const parts = birthDateStr.split("-").map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return 35;
+  const [y, m, d] = parts;
+  const birth = new Date(y, m - 1, d);
+  if (
+    isNaN(birth.getTime()) ||
+    birth.getFullYear() !== y ||
+    birth.getMonth() !== m - 1 ||
+    birth.getDate() !== d
+  ) {
+    return 35;
+  }
   const today = new Date();
   let age = today.getFullYear() - birth.getFullYear();
-  const m = today.getMonth() - birth.getMonth();
-  if (m < 0 || (m === 0 && today.getDate() < birth.getDate())) {
+  const monthDiff = today.getMonth() - birth.getMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birth.getDate())) {
     age--;
   }
   return Math.max(10, Math.min(110, age));

@@ -1,13 +1,16 @@
 import {
   db,
   calculateReadinessScore,
+  recalculateAndSaveReadiness,
   type MealLog,
+  type MealType,
   type WorkoutLog,
   type SleepLog,
   type BodyMetricLog,
   type ActivityLog,
   formatLocalDate,
 } from "./schema";
+import { sanitizeUserSettings } from "../settings";
 
 function formatDate(d: Date): string {
   return formatLocalDate(d);
@@ -295,23 +298,237 @@ export async function exportAllDataAsJson(): Promise<string> {
   );
 }
 
-export async function importAllDataFromJson(jsonString: string): Promise<void> {
-  const parsed = JSON.parse(jsonString);
-  const payload = parsed.data ?? parsed;
-  const importedSettings = parsed.settings ?? payload.settings;
+const VALID_MEAL_TYPES: ReadonlySet<MealType> = new Set<MealType>([
+  "breakfast",
+  "lunch",
+  "dinner",
+  "snack",
+]);
 
-  if (importedSettings && typeof window !== "undefined") {
+const DATA_IMAGE_URL_REGEX =
+  /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidDateString(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const [y, m, d] = value.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  return (
+    !isNaN(dt.getTime()) &&
+    dt.getFullYear() === y &&
+    dt.getMonth() === m - 1 &&
+    dt.getDate() === d
+  );
+}
+
+function requireNonNegNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`不正な数値フィールド (${field}) が含まれています`);
+  }
+  return value;
+}
+
+function clampScore(value: unknown, min: number, max: number, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`不正なスコアフィールド (${field}) が含まれています`);
+  }
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function validateAndSanitizeImageUrl(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === "") {
+    return undefined;
+  }
+  if (typeof value !== "string" || !DATA_IMAGE_URL_REGEX.test(value)) {
+    throw new Error(
+      "不正な画像URL形式が含まれています（JPEG/PNG/WebPのBase64 DataURLのみ許可されます）"
+    );
+  }
+  return value;
+}
+
+export async function importAllDataFromJson(jsonString: string): Promise<void> {
+  const parsed: unknown = JSON.parse(jsonString);
+  if (!isPlainObject(parsed)) {
+    throw new Error("バックアップJSONの形式が不正です");
+  }
+
+  const payload = parsed.data !== undefined ? parsed.data : parsed;
+  if (!isPlainObject(payload)) {
+    throw new Error("バックアップデータの構造が不正です");
+  }
+
+  const tableKeys = ["meals", "workouts", "sleepLogs", "bodyMetrics", "activities"] as const;
+  let hasRecognizedTable = false;
+  for (const key of tableKeys) {
+    if (payload[key] !== undefined) {
+      if (!Array.isArray(payload[key])) {
+        throw new Error(`テーブル "${key}" が配列形式ではありません`);
+      }
+      hasRecognizedTable = true;
+    }
+  }
+  if (!hasRecognizedTable) {
+    throw new Error("インポート可能なヘルスデータテーブルが見つかりません");
+  }
+
+  // バリデーション＆サニタイズは既存DB・設定を一切変更する前に完了させる
+  const mealsToInsert: Omit<MealLog, "id">[] = [];
+  if (Array.isArray(payload.meals)) {
+    for (const raw of payload.meals) {
+      if (!isPlainObject(raw) || !isValidDateString(raw.date)) {
+        throw new Error("食事ログに不正なレコードが含まれています");
+      }
+      if (typeof raw.mealType !== "string" || !VALID_MEAL_TYPES.has(raw.mealType as MealType)) {
+        throw new Error("食事ログの mealType が不正です");
+      }
+      const imageUrl = validateAndSanitizeImageUrl(raw.imageUrl);
+      const mealRecord: Omit<MealLog, "id"> = {
+        date: raw.date,
+        timestamp:
+          typeof raw.timestamp === "string" && raw.timestamp.trim()
+            ? raw.timestamp
+            : `${raw.date}T12:00:00`,
+        mealType: raw.mealType as MealType,
+        description:
+          typeof raw.description === "string" ? raw.description : "食事ログ",
+        calories: requireNonNegNumber(raw.calories, "meals.calories"),
+        protein: requireNonNegNumber(raw.protein, "meals.protein"),
+        fat: requireNonNegNumber(raw.fat, "meals.fat"),
+        carbs: requireNonNegNumber(raw.carbs, "meals.carbs"),
+        ...(imageUrl ? { imageUrl } : {}),
+      };
+      mealsToInsert.push(mealRecord);
+    }
+  }
+
+  const workoutsToInsert: Omit<WorkoutLog, "id">[] = [];
+  if (Array.isArray(payload.workouts)) {
+    for (const raw of payload.workouts) {
+      if (!isPlainObject(raw) || !isValidDateString(raw.date)) {
+        throw new Error("ワークアウトログに不正なレコードが含まれています");
+      }
+      workoutsToInsert.push({
+        date: raw.date,
+        timestamp:
+          typeof raw.timestamp === "string" && raw.timestamp.trim()
+            ? raw.timestamp
+            : `${raw.date}T12:00:00`,
+        type:
+          typeof raw.type === "string" && raw.type.trim()
+            ? raw.type
+            : "ワークアウト",
+        durationMinutes: requireNonNegNumber(
+          raw.durationMinutes,
+          "workouts.durationMinutes"
+        ),
+        intensity: clampScore(raw.intensity, 1, 5, "workouts.intensity") as
+          | 1
+          | 2
+          | 3
+          | 4
+          | 5,
+        caloriesBurned: requireNonNegNumber(
+          raw.caloriesBurned,
+          "workouts.caloriesBurned"
+        ),
+        memo: typeof raw.memo === "string" ? raw.memo : "",
+      });
+    }
+  }
+
+  const sleepMap = new Map<string, Omit<SleepLog, "id">>();
+  if (Array.isArray(payload.sleepLogs)) {
+    for (const raw of payload.sleepLogs) {
+      if (!isPlainObject(raw) || !isValidDateString(raw.date)) {
+        throw new Error("睡眠ログに不正なレコードが含まれています");
+      }
+      const durationHours = requireNonNegNumber(
+        raw.durationHours,
+        "sleepLogs.durationHours"
+      );
+      if (durationHours > 24) {
+        throw new Error("睡眠ログの durationHours が範囲外です");
+      }
+      sleepMap.set(raw.date, {
+        date: raw.date,
+        bedTime: typeof raw.bedTime === "string" ? raw.bedTime : "23:30",
+        wakeTime: typeof raw.wakeTime === "string" ? raw.wakeTime : "07:00",
+        durationHours,
+        qualityScore: clampScore(
+          raw.qualityScore,
+          1,
+          5,
+          "sleepLogs.qualityScore"
+        ) as 1 | 2 | 3 | 4 | 5,
+      });
+    }
+  }
+
+  const metricMap = new Map<string, Omit<BodyMetricLog, "id">>();
+  if (Array.isArray(payload.bodyMetrics)) {
+    for (const raw of payload.bodyMetrics) {
+      if (!isPlainObject(raw) || !isValidDateString(raw.date)) {
+        throw new Error("体組成ログに不正なレコードが含まれています");
+      }
+      const weightKg = requireNonNegNumber(raw.weightKg, "bodyMetrics.weightKg");
+      if (weightKg <= 0) {
+        throw new Error("体組成ログの weightKg は正の値である必要があります");
+      }
+      metricMap.set(raw.date, {
+        date: raw.date,
+        weightKg,
+        bodyFatPercentage: requireNonNegNumber(
+          raw.bodyFatPercentage,
+          "bodyMetrics.bodyFatPercentage"
+        ),
+      });
+    }
+  }
+
+  const activityMap = new Map<string, Omit<ActivityLog, "id">>();
+  if (Array.isArray(payload.activities)) {
+    for (const raw of payload.activities) {
+      if (!isPlainObject(raw) || !isValidDateString(raw.date)) {
+        throw new Error("アクティビティログに不正なレコードが含まれています");
+      }
+      activityMap.set(raw.date, {
+        date: raw.date,
+        steps: requireNonNegNumber(raw.steps, "activities.steps"),
+        activeMinutes: requireNonNegNumber(
+          raw.activeMinutes,
+          "activities.activeMinutes"
+        ),
+        readinessScore: clampScore(
+          raw.readinessScore,
+          0,
+          100,
+          "activities.readinessScore"
+        ),
+      });
+    }
+  }
+
+  const importedSettings = parsed.settings ?? payload.settings;
+  if (isPlainObject(importedSettings) && typeof window !== "undefined") {
     try {
       let currentApiKey = "";
       const currentRaw = window.localStorage.getItem("vital_pulse_user_settings_v1");
       if (currentRaw) {
         const cur = JSON.parse(currentRaw);
-        currentApiKey = cur.geminiApiKey || "";
+        if (isPlainObject(cur) && typeof cur.geminiApiKey === "string") {
+          currentApiKey = cur.geminiApiKey;
+        }
       }
-      const mergedSettings = {
+      const mergedSettings = sanitizeUserSettings({
         ...importedSettings,
-        geminiApiKey: currentApiKey || importedSettings.geminiApiKey || "",
-      };
+        geminiApiKey: currentApiKey,
+      });
       window.localStorage.setItem(
         "vital_pulse_user_settings_v1",
         JSON.stringify(mergedSettings)
@@ -325,13 +542,6 @@ export async function importAllDataFromJson(jsonString: string): Promise<void> {
     "rw",
     [db.meals, db.workouts, db.sleepLogs, db.bodyMetrics, db.activities],
     async () => {
-      // 既存データの読み出し
-      const [existingSleeps, existingMetrics, existingActivities] = await Promise.all([
-        db.sleepLogs.toArray(),
-        db.bodyMetrics.toArray(),
-        db.activities.toArray(),
-      ]);
-
       await Promise.all([
         db.meals.clear(),
         db.workouts.clear(),
@@ -340,64 +550,26 @@ export async function importAllDataFromJson(jsonString: string): Promise<void> {
         db.activities.clear(),
       ]);
 
-      if (Array.isArray(payload.meals)) {
-        await db.meals.bulkAdd(
-          payload.meals.map(({ id, ...m }: any) => m)
-        );
+      if (mealsToInsert.length > 0) {
+        await db.meals.bulkAdd(mealsToInsert);
       }
-      if (Array.isArray(payload.workouts)) {
-        await db.workouts.bulkAdd(
-          payload.workouts.map(({ id, ...w }: any) => w)
-        );
-      }
-
-      // 1日1件テーブルの重複排除（既存データ + インポートデータ。後から来たインポートデータを優先して最新1件とする）
-      // sleepLogs
-      const sleepMap = new Map<string, Omit<SleepLog, "id">>();
-      for (const s of existingSleeps) {
-        const { id, ...rest } = s;
-        sleepMap.set(s.date, rest);
-      }
-      if (Array.isArray(payload.sleepLogs)) {
-        for (const s of payload.sleepLogs) {
-          const { id, ...rest } = s;
-          sleepMap.set(s.date, rest);
-        }
+      if (workoutsToInsert.length > 0) {
+        await db.workouts.bulkAdd(workoutsToInsert);
       }
       if (sleepMap.size > 0) {
         await db.sleepLogs.bulkAdd(Array.from(sleepMap.values()));
       }
-
-      // bodyMetrics
-      const metricMap = new Map<string, Omit<BodyMetricLog, "id">>();
-      for (const b of existingMetrics) {
-        const { id, ...rest } = b;
-        metricMap.set(b.date, rest);
-      }
-      if (Array.isArray(payload.bodyMetrics)) {
-        for (const b of payload.bodyMetrics) {
-          const { id, ...rest } = b;
-          metricMap.set(b.date, rest);
-        }
-      }
       if (metricMap.size > 0) {
         await db.bodyMetrics.bulkAdd(Array.from(metricMap.values()));
       }
-
-      // activities
-      const activityMap = new Map<string, Omit<ActivityLog, "id">>();
-      for (const a of existingActivities) {
-        const { id, ...rest } = a;
-        activityMap.set(a.date, rest);
-      }
-      if (Array.isArray(payload.activities)) {
-        for (const a of payload.activities) {
-          const { id, ...rest } = a;
-          activityMap.set(a.date, rest);
-        }
-      }
       if (activityMap.size > 0) {
         await db.activities.bulkAdd(Array.from(activityMap.values()));
+      }
+
+      // インポートされた睡眠日付ごとに Readiness を再計算
+      const sleepDates = Array.from(sleepMap.keys()).sort();
+      for (const date of sleepDates) {
+        await recalculateAndSaveReadiness(date);
       }
     }
   );

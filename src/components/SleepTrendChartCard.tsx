@@ -14,8 +14,8 @@ import {
   ReferenceLine,
   Cell,
 } from "recharts";
-import { Moon, Sparkles, Clock, BatteryCharging, Plus } from "lucide-react";
-import { type SleepLog, addDaysToDateStr } from "@/lib/db/schema";
+import { Moon, Clock, Plus } from "lucide-react";
+import { type SleepLog, addDaysToDateStr, formatLocalDate } from "@/lib/db/schema";
 
 interface SleepTrendChartCardProps {
   sleepLogs: SleepLog[];
@@ -62,18 +62,23 @@ export function SleepTrendChartCard({
     });
   }, [sleepLogs]);
 
-  // 睡眠統計サマリー（平均睡眠時間・平均質・直近7日間の睡眠負債/貯金）
+  // 睡眠統計サマリー（カレンダー上の直近7日間の平均睡眠時間・平均質・睡眠負債/貯金）
   const stats = useMemo(() => {
-    if (chartData.length === 0) {
+    const anchorDate = selectedDate || formatLocalDate();
+    const minDate = addDaysToDateStr(anchorDate, -6);
+    const recent7 = chartData.filter(
+      (d) => d.fullDate >= minDate && d.fullDate <= anchorDate
+    );
+
+    if (recent7.length === 0) {
       return {
         avgHours: 0,
         avgQuality: 0,
         weeklyDebtOrSurplus: 0,
-        consistencyScore: 85,
+        sampleCount: 0,
       };
     }
 
-    const recent7 = chartData.slice(-7);
     const avgHours = Number(
       (
         recent7.reduce((s, d) => s + d.durationHours, 0) / recent7.length
@@ -96,14 +101,22 @@ export function SleepTrendChartCard({
       avgHours,
       avgQuality,
       weeklyDebtOrSurplus,
+      sampleCount: recent7.length,
     };
-  }, [chartData, targetSleepHours]);
+  }, [chartData, selectedDate, targetSleepHours]);
+
+  const BAR_COLORS = {
+    selected: "#38bdf8",
+    optimal: "#818cf8",
+    normal: "#6366f1",
+    low: "#f59e0b",
+  } as const;
 
   const getBarColor = (hours: number, quality: number, isSelected: boolean) => {
-    if (isSelected) return "#38bdf8"; // 選択中の日はスカイブルーでハイライト
-    if (hours >= targetSleepHours && quality >= 4) return "#818cf8"; // 理想的な深い睡眠 (Indigo)
-    if (hours >= targetSleepHours - 0.7) return "#6366f1"; // 良好 (Violet/Indigo)
-    return "#f59e0b"; // 睡眠不足注意 (Amber)
+    if (isSelected) return BAR_COLORS.selected; // 選択中の日はスカイブルーでハイライト
+    if (hours >= targetSleepHours && quality >= 4) return BAR_COLORS.optimal; // 理想的な深い睡眠 (Indigo)
+    if (hours >= targetSleepHours - 0.7) return BAR_COLORS.normal; // 標準・良好 (Indigo-500)
+    return BAR_COLORS.low; // 睡眠不足注意 (Amber)
   };
 
   return (
@@ -115,22 +128,27 @@ export function SleepTrendChartCard({
       {/* Top Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-5">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
               <Moon className="w-3 h-3" />
               Sleep Architecture &amp; 7-Day Moving Average
             </span>
             <span
               className={`text-xs font-bold px-2.5 py-0.5 rounded-md ${
-                stats.weeklyDebtOrSurplus >= 0
+                stats.sampleCount === 0
+                  ? "bg-slate-800 text-slate-400"
+                  : stats.weeklyDebtOrSurplus >= 0
                   ? "bg-emerald-500/15 text-emerald-300"
                   : "bg-amber-500/15 text-amber-300"
               }`}
             >
-              直近7日睡眠収支:{" "}
-              {stats.weeklyDebtOrSurplus >= 0
-                ? `+${stats.weeklyDebtOrSurplus}h (充足)`
-                : `${stats.weeklyDebtOrSurplus}h (睡眠負債)`}
+              {stats.sampleCount === 0
+                ? "直近7日睡眠収支: 記録なし"
+                : `直近7日睡眠収支 (${stats.sampleCount}日分): ${
+                    stats.weeklyDebtOrSurplus >= 0
+                      ? `+${stats.weeklyDebtOrSurplus}h (充足)`
+                      : `${stats.weeklyDebtOrSurplus}h (睡眠負債)`
+                  }`}
             </span>
           </div>
           <h2 className="text-lg font-bold text-white mt-1">
@@ -141,9 +159,9 @@ export function SleepTrendChartCard({
         {/* Summary Pills & Quick Add */}
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="px-3.5 py-2 rounded-2xl bg-slate-950/90 border border-slate-800 text-right">
-            <span className="block text-[10px] text-slate-400">7日平均睡眠</span>
+            <span className="block text-[10px] text-slate-400">直近7日平均睡眠</span>
             <span className="text-base font-extrabold text-indigo-300">
-              {stats.avgHours}
+              {stats.sampleCount > 0 ? stats.avgHours : "--"}
               <span className="text-xs font-normal text-slate-400 ml-0.5">
                 h / 目標{targetSleepHours}h
               </span>
@@ -153,7 +171,7 @@ export function SleepTrendChartCard({
           <div className="px-3.5 py-2 rounded-2xl bg-slate-950/90 border border-slate-800 text-right">
             <span className="block text-[10px] text-slate-400">平均睡眠の質</span>
             <span className="text-base font-extrabold text-teal-300">
-              ★ {stats.avgQuality}
+              ★ {stats.sampleCount > 0 ? stats.avgQuality : "--"}
               <span className="text-xs font-normal text-slate-400 ml-0.5">/ 5</span>
             </span>
           </div>
@@ -285,12 +303,32 @@ export function SleepTrendChartCard({
       <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
         <div className="flex flex-wrap items-center gap-4">
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-sm bg-indigo-400 inline-block" />
+            <span
+              className="w-3 h-3 rounded-sm inline-block"
+              style={{ backgroundColor: BAR_COLORS.optimal }}
+            />
             目標達成・高回復
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-3 rounded-sm bg-amber-500 inline-block" />
+            <span
+              className="w-3 h-3 rounded-sm inline-block"
+              style={{ backgroundColor: BAR_COLORS.normal }}
+            />
+            標準（概ね良好）
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="w-3 h-3 rounded-sm inline-block"
+              style={{ backgroundColor: BAR_COLORS.low }}
+            />
             睡眠不足注意
+          </span>
+          <span className="flex items-center gap-1.5">
+            <span
+              className="w-3 h-3 rounded-sm inline-block"
+              style={{ backgroundColor: BAR_COLORS.selected }}
+            />
+            選択中の日
           </span>
           <span className="flex items-center gap-1.5">
             <span className="w-4 h-1 rounded-full bg-teal-400 inline-block" />

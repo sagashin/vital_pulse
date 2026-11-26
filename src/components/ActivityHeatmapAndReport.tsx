@@ -11,12 +11,14 @@ import {
   Dumbbell,
   Utensils,
 } from "lucide-react";
-import type {
-  MealLog,
-  WorkoutLog,
-  SleepLog,
-  BodyMetricLog,
-  ActivityLog,
+import {
+  addDaysToDateStr,
+  formatLocalDate,
+  type MealLog,
+  type WorkoutLog,
+  type SleepLog,
+  type BodyMetricLog,
+  type ActivityLog,
 } from "@/lib/db/schema";
 import type { UserGoalsAndSettings } from "@/lib/settings";
 
@@ -112,8 +114,12 @@ export function ActivityHeatmapAndReport({
       // 2. 栄養＆PFC達成レベル (0-4)
       let nutritionLevel: 0 | 1 | 2 | 3 | 4 = 0;
       if (meal.cal > 0) {
-        const calDiffRatio = Math.abs(meal.cal - settings.targetCalories) / settings.targetCalories;
-        const proteinRatio = meal.p / settings.targetProteinG;
+        const calDiffRatio =
+          settings.targetCalories > 0
+            ? Math.abs(meal.cal - settings.targetCalories) / settings.targetCalories
+            : 1;
+        const proteinRatio =
+          settings.targetProteinG > 0 ? meal.p / settings.targetProteinG : 0;
         if (calDiffRatio <= 0.12 && proteinRatio >= 0.9) nutritionLevel = 4;
         else if (calDiffRatio <= 0.2 && proteinRatio >= 0.75) nutritionLevel = 3;
         else if (calDiffRatio <= 0.3) nutritionLevel = 2;
@@ -179,18 +185,21 @@ export function ActivityHeatmapAndReport({
     const avgSleep7 = Number(avgNonZero(last7, (d) => d.sleepHours).toFixed(1));
     const workoutDays7 = last7.filter((d) => d.workoutCal > 0).length;
 
-    // 7日間の体重変化
-    const sortedWeights = [...bodyMetrics].sort((a, b) => a.date.localeCompare(b.date));
-    const recentWeights = sortedWeights.slice(-7);
-    const weightChange7d =
-      recentWeights.length >= 2
-        ? Number(
-            (
-              recentWeights[recentWeights.length - 1].weightKg -
-              recentWeights[0].weightKg
-            ).toFixed(2)
-          )
-        : 0;
+    // 7日間の体重変化（カレンダー上の直近7日間のみを対象）
+    const todayStr = formatLocalDate(new Date());
+    const sevenDaysStart = addDaysToDateStr(todayStr, -6);
+    const recentWeights = bodyMetrics
+      .filter((b) => b.date >= sevenDaysStart && b.date <= todayStr)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    const hasWeightChangeData = recentWeights.length >= 2;
+    const weightChange7d = hasWeightChangeData
+      ? Number(
+          (
+            recentWeights[recentWeights.length - 1].weightKg -
+            recentWeights[0].weightKg
+          ).toFixed(2)
+        )
+      : 0;
 
     return {
       avgReadiness7,
@@ -200,8 +209,113 @@ export function ActivityHeatmapAndReport({
       avgSleep7,
       workoutDays7,
       weightChange7d,
+      hasWeightChangeData,
     };
   }, [calendarDays, bodyMetrics]);
+
+  const weeklySummary = useMemo(() => {
+    const {
+      avgReadiness7,
+      readinessDiff,
+      avgSteps7,
+      avgProtein7,
+      avgSleep7,
+      workoutDays7,
+    } = weeklyReport;
+
+    const hasAnyMetric =
+      avgReadiness7 > 0 ||
+      avgSteps7 > 0 ||
+      avgProtein7 > 0 ||
+      avgSleep7 > 0 ||
+      workoutDays7 > 0;
+
+    if (!hasAnyMetric) {
+      return {
+        tone: "neutral" as const,
+        message: (
+          <>
+            直近7日間の記録がまだ十分ではありません。食事・睡眠・アクティビティを記録すると、週間コンディションの傾向が表示されます。
+          </>
+        ),
+      };
+    }
+
+    const proteinRatio =
+      settings.targetProteinG > 0 ? avgProtein7 / settings.targetProteinG : 0;
+    const sleepGood = avgSleep7 >= Math.max(6.5, settings.targetSleepHours - 0.5);
+    const proteinGood = proteinRatio >= 0.85;
+    const readinessGood = avgReadiness7 >= 75;
+
+    const notes: string[] = [];
+    if (avgProtein7 > 0 && !proteinGood) {
+      notes.push(`タンパク質が目標(${settings.targetProteinG}g)より不足気味です`);
+    }
+    if (avgSleep7 > 0 && !sleepGood) {
+      notes.push("睡眠時間がやや短めのため回復優先がおすすめです");
+    }
+    if (workoutDays7 === 0 && avgSteps7 < 5000) {
+      notes.push("今週は運動量が少なめなので軽い有酸素運動から取り入れましょう");
+    }
+    if (readinessDiff <= -5) {
+      notes.push(`Readinessが前週比${readinessDiff}pt低下しているため疲労管理に注意しましょう`);
+    }
+
+    const isPositive =
+      notes.length === 0 &&
+      (readinessGood || avgReadiness7 === 0) &&
+      (proteinGood || avgProtein7 === 0) &&
+      (sleepGood || avgSleep7 === 0);
+
+    const metricsParts: React.ReactNode[] = [];
+    if (avgProtein7 > 0) {
+      metricsParts.push(
+        <span key="p">
+          平均タンパク質 <strong>{avgProtein7}g</strong>
+        </span>
+      );
+    }
+    if (avgSleep7 > 0) {
+      metricsParts.push(
+        <span key="s">
+          睡眠 <strong>{avgSleep7}時間</strong>
+        </span>
+      );
+    }
+    if (workoutDays7 > 0) {
+      metricsParts.push(
+        <span key="w">
+          運動 <strong>{workoutDays7}日</strong>
+        </span>
+      );
+    }
+
+    return {
+      tone: isPositive ? ("good" as const) : ("caution" as const),
+      message: (
+        <>
+          直近7日間は
+          {metricsParts.length > 0 ? (
+            <>
+              {" "}
+              {metricsParts.map((part, idx) => (
+                <React.Fragment key={idx}>
+                  {idx > 0 && "・"}
+                  {part}
+                </React.Fragment>
+              ))}{" "}
+              で推移しています。
+            </>
+          ) : (
+            "一部指標のみ記録されています。"
+          )}
+          {isPositive
+            ? "回復と栄養のバランスが良好で、安定したペースでコンディションを維持できています。"
+            : ` ${notes.join("。")}。`}
+        </>
+      ),
+    };
+  }, [weeklyReport, settings.targetProteinG, settings.targetSleepHours]);
 
   const getLevelColorClass = (level: 0 | 1 | 2 | 3 | 4) => {
     if (mode === "workout") {
@@ -416,14 +530,39 @@ export function ActivityHeatmapAndReport({
         </div>
 
         {/* Weekly Summary AI Assessment */}
-        <div className="mt-4 p-4 rounded-2xl bg-gradient-to-br from-emerald-500/10 via-slate-950 to-indigo-500/10 border border-emerald-500/25 space-y-1.5">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300">
+        <div
+          className={`mt-4 p-4 rounded-2xl bg-gradient-to-br border space-y-1.5 ${
+            weeklySummary.tone === "good"
+              ? "from-emerald-500/10 via-slate-950 to-indigo-500/10 border-emerald-500/25"
+              : weeklySummary.tone === "caution"
+              ? "from-amber-500/10 via-slate-950 to-slate-900 border-amber-500/25"
+              : "from-slate-900 via-slate-950 to-slate-900 border-slate-800"
+          }`}
+        >
+          <div
+            className={`flex items-center gap-1.5 text-xs font-bold ${
+              weeklySummary.tone === "good"
+                ? "text-emerald-300"
+                : weeklySummary.tone === "caution"
+                ? "text-amber-300"
+                : "text-slate-300"
+            }`}
+          >
             <CheckCircle2 className="w-4 h-4" />
-            <span>週間トレンド総評 (直近7日体重変化: {weeklyReport.weightChange7d}kg)</span>
+            <span>
+              週間トレンド総評 (直近7日体重変化:{" "}
+              {weeklyReport.hasWeightChangeData
+                ? `${
+                    weeklyReport.weightChange7d > 0
+                      ? `+${weeklyReport.weightChange7d}`
+                      : weeklyReport.weightChange7d
+                  }kg`
+                : "記録不足"}
+              )
+            </span>
           </div>
           <p className="text-xs text-slate-300 leading-relaxed">
-            直近7日間は平均タンパク質 <strong>{weeklyReport.avgProtein7}g</strong>・睡眠{" "}
-            <strong>{weeklyReport.avgSleep7}時間</strong> を維持できており、除脂肪体重（筋肉量）を守りながら理想的なペースでコンディションが推移しています。
+            {weeklySummary.message}
           </p>
         </div>
       </div>

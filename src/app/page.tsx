@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -29,6 +29,8 @@ import {
   HeartPulse,
   Mic,
   TrendingDown,
+  TrendingUp,
+  Minus,
   Award,
   Trash2,
   Sliders,
@@ -56,7 +58,8 @@ import { BioAgeAndMetabolicCard } from "@/components/BioAgeAndMetabolicCard";
 import { SleepTrendChartCard } from "@/components/SleepTrendChartCard";
 
 export default function HealthDashboardPage() {
-  const [selectedDate, setSelectedDate] = useState<string>(formatLocalDate());
+  const todayStr = formatLocalDate();
+  const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [quickLogOpen, setQuickLogOpen] = useState(false);
   const [quickLogTab, setQuickLogTab] = useState<QuickLogTab>("ai");
   const [dataModalOpen, setDataModalOpen] = useState(false);
@@ -64,13 +67,26 @@ export default function HealthDashboardPage() {
   const [settings, setSettings] =
     useState<UserGoalsAndSettings>(DEFAULT_USER_SETTINGS);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage((prev) => (prev === msg ? null : prev));
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
     }, 3800);
   };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // Load user custom goals & Gemini API key from localStorage
   useEffect(() => {
@@ -94,6 +110,10 @@ export default function HealthDashboardPage() {
   useEffect(() => {
     let mounted = true;
     async function checkAndAutoSeed() {
+      const userCleared =
+        typeof window !== "undefined" &&
+        window.localStorage.getItem("vital_pulse_user_cleared_v1") === "true";
+      if (userCleared) return;
       const count = await db.bodyMetrics.count();
       if (count === 0 && mounted) {
         await seedThirtyDaysDemoData();
@@ -211,11 +231,15 @@ export default function HealthDashboardPage() {
   }, [bodyMetrics]);
 
   const weightDelta30d = useMemo(() => {
-    if (weightChartData.length < 2) return 0;
-    const first = weightChartData[0].movingAvg7d;
-    const last = weightChartData[weightChartData.length - 1].movingAvg7d;
+    const minDate = addDaysToDateStr(todayStr, -30);
+    const recent30d = weightChartData.filter(
+      (d) => d.fullDate >= minDate && d.fullDate <= todayStr
+    );
+    if (recent30d.length < 2) return 0;
+    const first = recent30d[0].movingAvg7d;
+    const last = recent30d[recent30d.length - 1].movingAvg7d;
     return Number((last - first).toFixed(1));
-  }, [weightChartData]);
+  }, [weightChartData, todayStr]);
 
   // 3. 今日の栄養＆PFC集計（ユーザー設定の目標値と連動）
   const nutritionSummary = useMemo(() => {
@@ -274,14 +298,28 @@ export default function HealthDashboardPage() {
     setSelectedDate((prev) => addDaysToDateStr(prev, delta));
   };
 
-  const handleDeleteMeal = async (id?: number) => {
+  const handleDeleteMeal = async (id?: number, description?: string) => {
     if (!id) return;
+    const label = description ? `「${description}」` : "この食事ログ";
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(`${label}を削除してもよろしいですか？`)
+    ) {
+      return;
+    }
     await db.meals.delete(id);
     showToast("食事ログを削除しました");
   };
 
-  const handleDeleteWorkout = async (id?: number) => {
+  const handleDeleteWorkout = async (id?: number, workoutType?: string) => {
     if (!id) return;
+    const label = workoutType ? `「${workoutType}」` : "このワークアウトログ";
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(`${label}を削除してもよろしいですか？`)
+    ) {
+      return;
+    }
     await db.workouts.delete(id);
     const nextDate = addDaysToDateStr(selectedDate, 1);
     await recalculateAndSaveReadiness(nextDate);
@@ -297,7 +335,7 @@ export default function HealthDashboardPage() {
       : circleCircumference;
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 pb-28 relative overflow-x-hidden">
+    <div className="min-h-screen bg-slate-950 text-slate-100 pb-[calc(7rem+env(safe-area-inset-bottom))] relative overflow-x-clip">
       {/* Ambient Top Glow */}
       <div className="pointer-events-none fixed inset-x-0 -top-40 -z-10 transform-gpu overflow-hidden blur-3xl">
         <div
@@ -306,33 +344,40 @@ export default function HealthDashboardPage() {
       </div>
 
       {/* Toast Notification */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div
-            initial={{ y: -40, opacity: 0 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: -40, opacity: 0 }}
-            className="fixed top-4 right-4 z-50 flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-emerald-500/95 text-slate-950 font-bold text-xs shadow-2xl shadow-emerald-950/60"
-          >
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{toastMessage}</span>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="fixed top-4 right-4 z-50 pointer-events-none"
+      >
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div
+              initial={{ y: -40, opacity: 0 }}
+              animate={{ y: 0, opacity: 1 }}
+              exit={{ y: -40, opacity: 0 }}
+              className="pointer-events-auto flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-emerald-500/95 text-slate-950 font-bold text-xs shadow-2xl shadow-emerald-950/60"
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{toastMessage}</span>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-30 backdrop-blur-xl bg-slate-950/75 border-b border-slate-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-500 to-sky-500 flex items-center justify-center shadow-lg shadow-emerald-500/20">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-gradient-to-br from-emerald-400 via-teal-500 to-sky-500 flex items-center justify-center shadow-lg shadow-emerald-500/20 shrink-0">
               <HeartPulse className="w-5 h-5 text-slate-950 stroke-[2.5]" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-white">
+                <h1 className="text-sm sm:text-lg font-extrabold tracking-tight text-white truncate">
                   VITAL PULSE
                 </h1>
-                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                   PWA • LOCAL-FIRST AI
                 </span>
               </div>
@@ -343,20 +388,37 @@ export default function HealthDashboardPage() {
           </div>
 
           {/* Date Selector & Streak & Settings/Backup */}
-          <div className="flex items-center gap-2">
-            {/* Streak Badge */}
-            <div className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs font-semibold">
-              <Award className="w-4 h-4 text-amber-400" />
-              <span>{streakDays}日連続記録中</span>
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Streak Badge (compact on mobile/tablet, full on lg+) */}
+            <div
+              className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 lg:px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-xs font-semibold shrink-0"
+              title={`${streakDays}日連続記録中`}
+            >
+              <Award className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-400 shrink-0" />
+              <span className="lg:hidden">{streakDays}日</span>
+              <span className="hidden lg:inline">{streakDays}日連続記録中</span>
             </div>
 
+            {/* One-tap "今日" jump button */}
+            {selectedDate !== todayStr && (
+              <button
+                type="button"
+                onClick={() => setSelectedDate(todayStr)}
+                className="px-2 sm:px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 text-xs font-bold transition shrink-0 whitespace-nowrap"
+                title="今日の日付に戻る"
+              >
+                今日
+              </button>
+            )}
+
             {/* Date Navigator */}
-            <div className="flex items-center bg-slate-900/90 border border-slate-800 rounded-xl p-1">
+            <div className="flex items-center bg-slate-900/90 border border-slate-800 rounded-xl p-0.5 sm:p-1">
               <button
                 type="button"
                 onClick={() => shiftSelectedDate(-1)}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
                 title="前日"
+                aria-label="前日"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -364,13 +426,15 @@ export default function HealthDashboardPage() {
                 type="date"
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
-                className="bg-transparent text-base sm:text-xs font-mono font-semibold text-slate-200 px-2 focus:outline-none cursor-pointer"
+                aria-label="日付を選択"
+                className="bg-transparent text-base sm:text-xs font-mono font-semibold text-slate-200 px-1 sm:px-2 w-[116px] sm:w-auto focus:outline-none cursor-pointer"
               />
               <button
                 type="button"
                 onClick={() => shiftSelectedDate(1)}
                 className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
                 title="翌日"
+                aria-label="翌日"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -380,8 +444,9 @@ export default function HealthDashboardPage() {
             <button
               type="button"
               onClick={() => setGoalsModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-semibold text-slate-200 transition"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-semibold text-slate-200 transition"
               title="目標PFC・体重・Gemini API設定"
+              aria-label="目標・AI設定"
             >
               <Sliders className="w-3.5 h-3.5 text-sky-400" />
               <span className="hidden md:inline">目標・AI設定</span>
@@ -391,8 +456,9 @@ export default function HealthDashboardPage() {
             <button
               type="button"
               onClick={() => setDataModalOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-semibold text-slate-200 transition"
+              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-xs font-semibold text-slate-200 transition"
               title="IndexedDBバックアップ・デモデータ再生成"
+              aria-label="DB管理"
             >
               <Database className="w-3.5 h-3.5 text-emerald-400" />
               <span className="hidden sm:inline">DB管理</span>
@@ -497,13 +563,32 @@ export default function HealthDashboardPage() {
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs font-semibold uppercase tracking-wider text-sky-400">
                     Weight &amp; Moving Average Trend
                   </span>
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-500/15 text-emerald-300">
-                    <TrendingDown className="w-3.5 h-3.5" />
-                    30日トレンド {weightDelta30d <= 0 ? `${weightDelta30d}kg` : `+${weightDelta30d}kg`}
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                      weightDelta30d > 0
+                        ? "bg-rose-500/15 text-rose-300"
+                        : weightDelta30d < 0
+                        ? "bg-emerald-500/15 text-emerald-300"
+                        : "bg-slate-800 text-slate-300"
+                    }`}
+                  >
+                    {weightDelta30d > 0 ? (
+                      <TrendingUp className="w-3.5 h-3.5" />
+                    ) : weightDelta30d < 0 ? (
+                      <TrendingDown className="w-3.5 h-3.5" />
+                    ) : (
+                      <Minus className="w-3.5 h-3.5" />
+                    )}
+                    30日トレンド{" "}
+                    {weightDelta30d > 0
+                      ? `+${weightDelta30d}kg`
+                      : weightDelta30d < 0
+                      ? `${weightDelta30d}kg`
+                      : "±0kg"}
                   </span>
                   <span className="text-[11px] text-slate-400 hidden sm:inline">
                     (目標: {settings.targetWeightKg}kg)
@@ -535,7 +620,25 @@ export default function HealthDashboardPage() {
 
             {/* Recharts Composed Chart */}
             <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
+              {weightChartData.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center rounded-2xl bg-slate-950/60 border border-dashed border-slate-800 p-6 text-center">
+                  <Scale className="w-8 h-8 text-slate-600 mb-2" />
+                  <p className="text-sm font-semibold text-slate-300">
+                    まだ体重・体脂肪の記録がありません
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1 mb-4">
+                    最初の体重を記録すると、7日間移動平均線と30日トレンドが表示されます
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => openQuickModal("body")}
+                    className="px-4 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-sky-300 text-xs font-bold transition"
+                  >
+                    + 最初の体重を記録
+                  </button>
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart
                   data={weightChartData}
                   margin={{ top: 10, right: 16, left: -10, bottom: 0 }}
@@ -620,6 +723,7 @@ export default function HealthDashboardPage() {
                   />
                 </ComposedChart>
               </ResponsiveContainer>
+              )}
             </div>
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 border-t border-slate-800/80 pt-3">
@@ -693,27 +797,45 @@ export default function HealthDashboardPage() {
                       / {nutritionSummary.targetCal.toLocaleString()} kcal
                     </span>
                   </div>
-                  <span className="text-xs font-semibold text-emerald-400">
-                    残り{" "}
-                    {Math.max(
-                      0,
-                      nutritionSummary.targetCal - nutritionSummary.totalCal
-                    ).toLocaleString()}{" "}
-                    kcal
-                  </span>
+                  {nutritionSummary.totalCal > nutritionSummary.targetCal ? (
+                    <span className="text-xs font-semibold text-rose-400">
+                      +{(
+                        nutritionSummary.totalCal - nutritionSummary.targetCal
+                      ).toLocaleString()}{" "}
+                      kcal 超過
+                    </span>
+                  ) : (
+                    <span className="text-xs font-semibold text-emerald-400">
+                      残り{" "}
+                      {(
+                        nutritionSummary.targetCal - nutritionSummary.totalCal
+                      ).toLocaleString()}{" "}
+                      kcal
+                    </span>
+                  )}
                 </div>
                 <div className="w-full h-2.5 rounded-full bg-slate-800 overflow-hidden">
                   <motion.div
                     initial={{ width: 0 }}
                     animate={{
-                      width: `${Math.min(
-                        100,
-                        Math.round(
-                          (nutritionSummary.totalCal / nutritionSummary.targetCal) * 100
-                        )
-                      )}%`,
+                      width: `${
+                        nutritionSummary.targetCal > 0
+                          ? Math.min(
+                              100,
+                              Math.round(
+                                (nutritionSummary.totalCal /
+                                  nutritionSummary.targetCal) *
+                                  100
+                              )
+                            )
+                          : 0
+                      }%`,
                     }}
-                    className="h-full rounded-full bg-gradient-to-r from-amber-400 via-emerald-400 to-teal-400"
+                    className={`h-full rounded-full ${
+                      nutritionSummary.totalCal > nutritionSummary.targetCal
+                        ? "bg-gradient-to-r from-amber-400 to-rose-500"
+                        : "bg-gradient-to-r from-amber-400 via-emerald-400 to-teal-400"
+                    }`}
                   />
                 </div>
               </div>
@@ -743,7 +865,10 @@ export default function HealthDashboardPage() {
                     text: "text-sky-300",
                   },
                 ].map((macro) => {
-                  const pct = Math.min(100, Math.round((macro.current / macro.target) * 100));
+                  const pct =
+                    macro.target > 0
+                      ? Math.min(100, Math.round((macro.current / macro.target) * 100))
+                      : 0;
                   return (
                     <div key={macro.label}>
                       <div className="flex justify-between text-xs mb-1">
@@ -793,13 +918,14 @@ export default function HealthDashboardPage() {
                       </span>
                       <span className="text-slate-200 truncate">{m.description}</span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0">
                       <span className="font-bold text-amber-300">{m.calories}kcal</span>
                       <button
                         type="button"
-                        onClick={() => handleDeleteMeal(m.id)}
-                        className="text-slate-500 hover:text-rose-400"
+                        onClick={() => handleDeleteMeal(m.id, m.description)}
+                        className="p-2 -mr-1 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
                         title="削除"
+                        aria-label={`${m.description}を削除`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -889,7 +1015,7 @@ export default function HealthDashboardPage() {
             className="md:col-span-4 rounded-3xl bg-slate-900/80 border border-slate-800/80 p-6 backdrop-blur-sm flex flex-col justify-between"
           >
             <div>
-              <div className="flex items-center justify-between mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
                 <div>
                   <span className="text-xs font-semibold uppercase tracking-wider text-rose-400">
                     Active Energy &amp; Steps
@@ -898,13 +1024,22 @@ export default function HealthDashboardPage() {
                     運動＆アクティビティ
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openQuickModal("workout")}
-                  className="px-3 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs font-semibold transition"
-                >
-                  + 運動記録
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openQuickModal("activity")}
+                    className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-semibold transition"
+                  >
+                    + 歩数・活動
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openQuickModal("workout")}
+                    className="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 text-xs font-semibold transition"
+                  >
+                    + 運動記録
+                  </button>
+                </div>
               </div>
 
               {/* Steps & Active Minutes */}
@@ -955,15 +1090,16 @@ export default function HealthDashboardPage() {
                           <Zap className="w-3.5 h-3.5 text-rose-400" />
                           {w.type}
                         </span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex items-center gap-1">
                           <span className="font-bold text-rose-300">
                             -{w.caloriesBurned} kcal ({w.durationMinutes}分)
                           </span>
                           <button
                             type="button"
-                            onClick={() => handleDeleteWorkout(w.id)}
-                            className="text-slate-500 hover:text-rose-400 transition"
+                            onClick={() => handleDeleteWorkout(w.id, w.type)}
+                            className="p-2 -mr-1 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition"
                             title="削除"
+                            aria-label={`${w.type}を削除`}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1048,7 +1184,7 @@ export default function HealthDashboardPage() {
       </main>
 
       {/* Floating Action Bar (Quick Record Launcher) */}
-      <div className="fixed bottom-5 inset-x-0 z-40 flex justify-center px-4 pointer-events-none">
+      <div className="fixed bottom-[calc(1.25rem+env(safe-area-inset-bottom))] inset-x-0 z-40 flex justify-center px-4 pointer-events-none">
         <motion.div
           initial={{ y: 50, opacity: 0 }}
           animate={{ y: 0, opacity: 1 }}
@@ -1057,6 +1193,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("ai")}
+            aria-label="音声・AIで記録"
             className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-extrabold text-xs shadow-lg shadow-emerald-950/50 transition"
           >
             <Mic className="w-4 h-4 stroke-[2.5]" />
@@ -1066,6 +1203,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("photo")}
+            aria-label="写真AIで食事解析"
             className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/40 text-teal-200 font-bold text-xs transition"
           >
             <Camera className="w-4 h-4 text-teal-300" />
@@ -1077,6 +1215,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("meal")}
+            aria-label="食事を記録"
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hover:bg-slate-800 text-xs font-semibold text-slate-200 transition"
           >
             <Utensils className="w-4 h-4 text-amber-400" />
@@ -1086,6 +1225,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("body")}
+            aria-label="体重・体脂肪を記録"
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hover:bg-slate-800 text-xs font-semibold text-slate-200 transition"
           >
             <Scale className="w-4 h-4 text-sky-400" />
@@ -1095,6 +1235,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("workout")}
+            aria-label="運動・ワークアウトを記録"
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hover:bg-slate-800 text-xs font-semibold text-slate-200 transition"
           >
             <Dumbbell className="w-4 h-4 text-rose-400" />
@@ -1104,6 +1245,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("sleep")}
+            aria-label="睡眠を記録"
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hover:bg-slate-800 text-xs font-semibold text-slate-200 transition"
           >
             <Moon className="w-4 h-4 text-indigo-400" />
@@ -1113,6 +1255,7 @@ export default function HealthDashboardPage() {
           <button
             type="button"
             onClick={() => openQuickModal("activity")}
+            aria-label="歩数・活動時間を記録"
             className="flex items-center gap-1.5 px-3 py-2.5 rounded-2xl hover:bg-slate-800 text-xs font-semibold text-slate-200 transition"
           >
             <Footprints className="w-4 h-4 text-emerald-400" />

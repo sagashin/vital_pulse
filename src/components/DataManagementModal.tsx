@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   X,
@@ -20,6 +20,8 @@ import {
 } from "@/lib/db/seeder";
 import { formatLocalDate } from "@/lib/db/schema";
 
+const USER_CLEARED_KEY = "vital_pulse_user_cleared_v1";
+
 interface DataManagementModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -34,12 +36,35 @@ export function DataManagementModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isBusy, setIsBusy] = useState(false);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isOpen, onClose]);
+
   const handleSeedDemo = async () => {
+    if (
+      !window.confirm(
+        "現在のデータを上書きして、過去30日分のデモデータを再生成しますか？"
+      )
+    ) {
+      return;
+    }
     setIsBusy(true);
     try {
       await seedThirtyDaysDemoData();
+      if (typeof window !== "undefined") {
+        window.localStorage.removeItem(USER_CLEARED_KEY);
+      }
       onNotify("過去30日分のリアルなデモデータをIndexedDBへ投入しました！");
       onClose();
+    } catch {
+      onNotify("デモデータの再生成に失敗しました");
     } finally {
       setIsBusy(false);
     }
@@ -58,33 +83,60 @@ export function DataManagementModal({
       a.click();
       URL.revokeObjectURL(url);
       onNotify("全データのJSONバックアップをダウンロードしました");
+    } catch {
+      onNotify("JSONバックアップのエクスポートに失敗しました");
     } finally {
       setIsBusy(false);
     }
   };
 
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
+    if (
+      !window.confirm(
+        "現在のデータを上書きして、選択したJSONバックアップから復元しますか？"
+      )
+    ) {
+      input.value = "";
+      return;
+    }
     setIsBusy(true);
     try {
       const text = await file.text();
       await importAllDataFromJson(text);
+      if (typeof window !== "undefined") {
+        window.localStorage.removeItem(USER_CLEARED_KEY);
+      }
       onNotify("JSONバックアップファイルから全データを復元しました！");
       onClose();
     } catch {
       onNotify("JSONファイルの形式が正しくありません");
     } finally {
+      input.value = "";
       setIsBusy(false);
     }
   };
 
   const handleClearAll = async () => {
+    if (
+      !window.confirm(
+        "IndexedDB内のすべての健康ログを削除します。この操作は元に戻せません。実行しますか？"
+      )
+    ) {
+      return;
+    }
     setIsBusy(true);
     try {
       await clearAllHealthData();
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(USER_CLEARED_KEY, "true");
+      }
       onNotify("IndexedDB内の全データをリセットしました");
       onClose();
+    } catch {
+      onNotify("データの削除に失敗しました");
     } finally {
       setIsBusy(false);
     }
@@ -103,6 +155,9 @@ export function DataManagementModal({
           />
 
           <motion.div
+            role="dialog"
+            aria-modal="true"
+            aria-label="ローカルDB管理 & バックアップ"
             initial={{ y: 60, opacity: 0, scale: 0.97 }}
             animate={{ y: 0, opacity: 1, scale: 1 }}
             exit={{ y: 60, opacity: 0, scale: 0.97 }}
@@ -123,7 +178,9 @@ export function DataManagementModal({
                 </div>
               </div>
               <button
+                type="button"
                 onClick={onClose}
+                aria-label="閉じる"
                 className="p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
               >
                 <X className="w-4 h-4" />
